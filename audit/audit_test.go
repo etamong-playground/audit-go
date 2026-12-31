@@ -207,8 +207,8 @@ func TestAccessLog_Emit(t *testing.T) {
 		w.WriteHeader(http.StatusTeapot)
 	})))
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/x", nil)
-	req.Header.Set("X-Forwarded-For", "203.0.113.1, 10.0.0.1")
-	req.Header.Set("X-Forwarded-Email", "to.jooholee@gmail.com")
+	req.Header.Set("X-Forwarded-For", "198.51.100.99, 203.0.113.1, 10.0.0.1")
+	req.Header.Set("X-Forwarded-Email", "spoofed@example.com")
 	h.ServeHTTP(httptest.NewRecorder(), req)
 
 	line := buf.String()
@@ -225,11 +225,122 @@ func TestAccessLog_Emit(t *testing.T) {
 	if rec["ip"] != "203.0.113.1" {
 		t.Errorf("ip=%v want 203.0.113.1", rec["ip"])
 	}
-	if rec["user"] != "to.jooholee@gmail.com" {
-		t.Errorf("user=%v", rec["user"])
+	if u, ok := rec["user"]; ok && u != "" {
+		t.Errorf("user=%v want empty when TrustForwardAuth is false", u)
 	}
 	if ref, _ := rec["ref"].(string); len(ref) != 8 {
 		t.Errorf("ref=%v, want 8-hex", rec["ref"])
+	}
+}
+
+func TestAccessLog_TrustForwardAuthAndExplicitUser(t *testing.T) {
+	t.Run("config TrustForwardAuth=true", func(t *testing.T) {
+		var buf bytes.Buffer
+		cfgOnce = sync.Once{}
+		logger = nil
+		cfg = Config{}
+		Init(Config{App: "testapp", Salt: "test-salt", Output: &buf, TrustForwardAuth: true})
+
+		h := RequestIDMiddleware(AccessLogMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})))
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/x", nil)
+		req.Header.Set("X-Forwarded-Email", "to.jooholee@gmail.com")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+
+		var rec map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+			t.Fatalf("not JSON: %v", err)
+		}
+		if rec["user"] != "to.jooholee@gmail.com" {
+			t.Errorf("user=%v want to.jooholee@gmail.com", rec["user"])
+		}
+	})
+
+	t.Run("explicit User callback overrides default", func(t *testing.T) {
+		var buf bytes.Buffer
+		resetForTest(&buf)
+
+		h := RequestIDMiddleware(AccessLogMiddlewareWithOptions(
+			http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}),
+			AccessLogOptions{User: AuthUser},
+		))
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/x", nil)
+		req.Header.Set("X-Forwarded-Email", "proxy@example.com")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+
+		var rec map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &rec); err != nil {
+			t.Fatalf("not JSON: %v", err)
+		}
+		if rec["user"] != "proxy@example.com" {
+			t.Errorf("user=%v want proxy@example.com", rec["user"])
+		}
+	})
+}
+
+func TestClientIP_AntiSpoof(t *testing.T) {
+	cases := []struct {
+		name       string
+		xff        string
+		xri        string
+		remoteAddr string
+		want       string
+	}{
+		{
+			name:       "spoofed left IP and internal right proxy hop",
+			xff:        "198.51.100.99, 203.0.113.1, 10.0.0.1",
+			remoteAddr: "10.244.0.5:1234",
+			want:       "203.0.113.1",
+		},
+		{
+			name:       "skips invalid tokens from right",
+			xff:        "not-an-ip, 203.0.113.1",
+			remoteAddr: "10.244.0.5:1234",
+			want:       "203.0.113.1",
+		},
+		{
+			name:       "all-internal returns rightmost valid",
+			xff:        "10.119.0.50, 10.244.1.8",
+			remoteAddr: "10.244.0.5:1234",
+			want:       "10.244.1.8",
+		},
+		{
+			name:       "invalid X-Real-Ip falls back to IPv6 RemoteAddr host",
+			xri:        "garbage",
+			remoteAddr: "[2001:db8::1]:8443",
+			want:       "2001:db8::1",
+		},
+		{
+			name:       "valid X-Real-Ip used when XFF absent",
+			xri:        "203.0.113.9",
+			remoteAddr: "10.244.0.5:1234",
+			want:       "203.0.113.9",
+		},
+		{
+			name:       "multiple invalid XFF tokens fall back to X-Real-Ip",
+			xff:        "foo, bar",
+			xri:        "203.0.113.10",
+			remoteAddr: "10.244.0.5:1234",
+			want:       "203.0.113.10",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.xff != "" {
+				req.Header.Set("X-Forwarded-For", tc.xff)
+			}
+			if tc.xri != "" {
+				req.Header.Set("X-Real-Ip", tc.xri)
+			}
+			if got := ClientIP(req); got != tc.want {
+				t.Errorf("ClientIP() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

@@ -116,7 +116,7 @@ func TestAccessOptionsRemainLocalAndKeepHealthExclusion(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[1]), &legacy); err != nil {
 		t.Fatal(err)
 	}
-	if omitted["ip"] != "" || omitted["user"] != nil || legacy["ip"] != "192.0.2.44" || legacy["user"] != "fixture-user" {
+	if omitted["ip"] != "" || omitted["user"] != nil || legacy["ip"] != "192.0.2.44" || legacy["user"] != nil {
 		t.Fatal(omitted, legacy)
 	}
 	output.Reset()

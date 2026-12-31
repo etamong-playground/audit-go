@@ -24,6 +24,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -44,6 +45,10 @@ type Config struct {
 	// Output is the writer for both access and audit JSON lines. Defaults to
 	// os.Stdout, which Promtail tails into Loki.
 	Output io.Writer
+	// TrustForwardAuth opts into reading X-Forwarded-* identity headers as the
+	// default access-log user. Leave false for apps using native in-app OIDC so
+	// client-supplied forwarded headers cannot spoof access-log attribution.
+	TrustForwardAuth bool
 }
 
 var (
@@ -170,7 +175,11 @@ func AccessLogMiddlewareWithOptions(next http.Handler, options AccessLogOptions)
 		if options.Route != nil {
 			path = options.Route(r)
 		}
-		ip, user := ClientIP(r), AuthUser(r)
+		ip := ClientIP(r)
+		user := ""
+		if cfg.TrustForwardAuth {
+			user = AuthUser(r)
+		}
 		if options.ClientIP != nil {
 			ip = options.ClientIP(r)
 		}
@@ -213,20 +222,42 @@ func Line(ref, actor, action, target, result string, detail map[string]any) {
 	)
 }
 
-// ClientIP returns the first X-Forwarded-For entry, falling back to X-Real-Ip
-// and then the socket peer. Trusts the cluster ingress to set these headers.
+func isTrustedProxyIP(ip net.IP) bool {
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
+}
+
+// ClientIP returns the client IP from X-Forwarded-For scanned right-to-left:
+// it skips invalid entries and trusted proxy hops (loopback, RFC1918/ULA,
+// link-local) so client-prepended entries cannot spoof the address, falling
+// back to the rightmost valid XFF entry, then X-Real-Ip, then RemoteAddr.
 func ClientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if i := strings.IndexByte(xff, ','); i > 0 {
-			return strings.TrimSpace(xff[:i])
+		parts := strings.Split(xff, ",")
+		rightmostValid := ""
+		for i := len(parts) - 1; i >= 0; i-- {
+			tok := strings.TrimSpace(parts[i])
+			parsed := net.ParseIP(tok)
+			if parsed == nil {
+				continue
+			}
+			if rightmostValid == "" {
+				rightmostValid = tok
+			}
+			if !isTrustedProxyIP(parsed) {
+				return tok
+			}
 		}
-		return strings.TrimSpace(xff)
+		if rightmostValid != "" {
+			return rightmostValid
+		}
 	}
-	if xri := r.Header.Get("X-Real-Ip"); xri != "" {
-		return xri
+	if xri := strings.TrimSpace(r.Header.Get("X-Real-Ip")); xri != "" {
+		if net.ParseIP(xri) != nil {
+			return xri
+		}
 	}
-	if i := strings.LastIndex(r.RemoteAddr, ":"); i > 0 {
-		return r.RemoteAddr[:i]
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
 	}
 	return r.RemoteAddr
 }
